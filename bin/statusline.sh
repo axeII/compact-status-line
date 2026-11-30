@@ -8,10 +8,96 @@ get() {
   printf '%s' "$input" | jq -r "$1 // empty" 2>/dev/null
 }
 
-CYAN='\033[36m'; DIM='\033[2m'; GREEN='\033[32m'; YELLOW='\033[33m'; RED='\033[31m'; PURPLE='\033[35m'; RESET='\033[0m'
+# ---------------------------------------------------------------------------
+# Terminal background detection
+#
+# Claude Code does not pass its theme (or the terminal background) in the
+# status line JSON, so we work it out ourselves. Everything below stays on the
+# terminal's own ANSI palette so the line matches whatever theme is loaded --
+# we only pick *which* palette entries read well against the background.
+#
+# Order: explicit override, then COLORFGBG (set by some terminals), then the
+# macOS system appearance, then dark. A terminal that follows the system
+# appearance (Ghostty with `theme = dark:...,light:...`, for example) matches
+# the macOS answer. On Linux without COLORFGBG the result is dark.
+#
+# The answer is cached in $TMPDIR for 10 seconds, because the status line
+# re-renders often and `defaults read` costs a process spawn.
+#
+# Override with: CLAUDE_STATUSLINE_THEME=light|dark
+# ---------------------------------------------------------------------------
+bg_cache="${TMPDIR:-/tmp}/claude-statusline-bg"
+bg_cache_ttl=10
+
+# GNU form first: GNU `stat -f` means --file-system, so `stat -f %m` prints a
+# filesystem report to stdout before failing, and that text would end up in
+# the mtime. BSD/macOS `stat -c` fails without printing anything to stdout.
+file_mtime() {
+  stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null
+}
+
+probe_background() {
+  # COLORFGBG is "fg;bg"; a background index of 7 or 9-15 is a light one.
+  if [ -n "${COLORFGBG:-}" ]; then
+    case "${COLORFGBG##*;}" in
+      7|9|10|11|12|13|14|15) printf 'light'; return ;;
+      0|1|2|3|4|5|6|8)       printf 'dark';  return ;;
+    esac
+  fi
+  if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+    # The key is absent entirely in light mode, which is the "light" answer.
+    if [ "$(defaults read -g AppleInterfaceStyle 2>/dev/null)" = "Dark" ]; then
+      printf 'dark'
+    else
+      printf 'light'
+    fi
+    return
+  fi
+  printf 'dark'
+}
+
+background="${CLAUDE_STATUSLINE_THEME:-}"
+if [ -z "$background" ]; then
+  now_ts="$(date +%s)"
+  cached_at="$(file_mtime "$bg_cache")"
+  # Anything but a plain number means no usable cache; under `set -u`,
+  # arithmetic on stray text would stop the script.
+  case "$cached_at" in ''|*[!0-9]*) cached_at="" ;; esac
+  if [ -n "$cached_at" ] && [ $(( now_ts - cached_at )) -lt "$bg_cache_ttl" ]; then
+    background="$(cat "$bg_cache" 2>/dev/null)"
+  fi
+  if [ -z "$background" ]; then
+    background="$(probe_background)"
+    printf '%s' "$background" > "$bg_cache" 2>/dev/null
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Palette
+#
 # DIM (SGR 2) rather than a hard-coded gray: it dims whatever the terminal's
-# own foreground already is, so it stays legible on both light and dark
-# backgrounds instead of washing out on one of them.
+# own foreground already is, so it stays legible on both backgrounds.
+#
+# On a light background the mid-tone hues of most themes (yellow and magenta
+# especially) sit close to white, so they are rendered bold to thicken the
+# strokes, and the usage bars borrow blue -- which stays strong on light --
+# instead of magenta. On dark the plain hues already have plenty of contrast.
+# ---------------------------------------------------------------------------
+BOLD='\033[1m'; DIM='\033[2m'; RESET='\033[0m'
+
+if [ "$background" = "light" ]; then
+  CYAN="${BOLD}\033[36m"
+  GREEN="${BOLD}\033[32m"
+  YELLOW="${BOLD}\033[33m"
+  RED="${BOLD}\033[31m"
+  USAGE="${BOLD}\033[34m"
+else
+  CYAN='\033[36m'
+  GREEN='\033[32m'
+  YELLOW='\033[33m'
+  RED='\033[31m'
+  USAGE='\033[35m'
+fi
 
 # Green under 70%, yellow 70-89%, red 90%+.
 level_color() {
@@ -25,16 +111,20 @@ level_color() {
 # block cells for the rest. Any nonzero pct shows at least one filled
 # cell, since a bar's width is often too coarse to round it up on its
 # own (e.g. 5% on an 8-cell bar rounds to zero otherwise).
-build_bar() {
-  local pct=$1 width=$2
+#
+# The empty cells are drawn dim rather than in the accent color: a colored
+# shade block is nearly invisible on a light background, so an unfilled bar
+# would otherwise vanish there.
+render_bar() {
+  local pct=$1 width=$2 color=$3
   local filled=$(( (pct * width + 50) / 100 ))
   [ "$filled" -eq 0 ] && [ "$pct" -gt 0 ] && filled=1
   [ "$filled" -gt "$width" ] && filled=$width
   local empty=$((width - filled))
-  local bar="" i
-  for (( i = 0; i < filled; i++ )); do bar+="█"; done
-  for (( i = 0; i < empty; i++ )); do bar+="░"; done
-  printf '%s' "$bar"
+  local on="" off="" i
+  for (( i = 0; i < filled; i++ )); do on+="█"; done
+  for (( i = 0; i < empty; i++ )); do off+="░"; done
+  printf '%s' "${on:+${color}${on}${RESET}}${off:+${DIM}${off}${RESET}}"
 }
 
 # Formats a countdown in seconds as "Xd" once a day or more remains, else
@@ -109,13 +199,13 @@ ctx_part=""
 if [ -n "$ctx_pct" ]; then
   ctx_int="$(LC_ALL=C printf '%.0f' "$ctx_pct")"
   ctx_color="$(level_color "$ctx_int")"
-  ctx_bar="$(build_bar "$ctx_int" 10)"
-  ctx_part=" ${ctx_color}${ctx_bar} ${ctx_int}%${RESET}"
+  ctx_bar="$(render_bar "$ctx_int" 10 "$ctx_color")"
+  ctx_part=" ${ctx_bar} ${ctx_color}${ctx_int}%${RESET}"
 fi
 
 # 5h / 7-day rate-limit usage — only present for Claude.ai subscribers after
-# the first API response of the session; omitted otherwise. Purple snake
-# bars regardless of level, so they read as "usage" rather than "alert".
+# the first API response of the session; omitted otherwise. A single "usage"
+# hue regardless of level, so they read as "usage" rather than "alert".
 # Each is labeled with the time left until that window resets.
 now="$(date +%s)"
 five="$(get '.rate_limits.five_hour.used_percentage')"
@@ -126,18 +216,18 @@ limits_part=""
 lp=""
 if [ -n "$five" ]; then
   five_int="$(LC_ALL=C printf '%.0f' "$five")"
-  five_bar="$(build_bar "$five_int" 8)"
+  five_bar="$(render_bar "$five_int" 8 "$USAGE")"
   five_left=""
   case "$five_resets" in ''|*[!0-9]*) ;; *) five_left="$(format_remaining $(( five_resets - now )))" ;; esac
-  lp="${DIM}Usage${RESET} ${PURPLE}${five_bar}${RESET} ${five_int}%"
+  lp="${DIM}Usage${RESET} ${five_bar} ${five_int}%"
   [ -n "$five_left" ] && lp="${lp} ${DIM}(${five_left} / 5h)${RESET}"
 fi
 if [ -n "$week" ]; then
   week_int="$(LC_ALL=C printf '%.0f' "$week")"
-  week_bar="$(build_bar "$week_int" 8)"
+  week_bar="$(render_bar "$week_int" 8 "$USAGE")"
   week_left=""
   case "$week_resets" in ''|*[!0-9]*) ;; *) week_left="$(format_remaining $(( week_resets - now )))" ;; esac
-  w="${DIM}Weekly${RESET} ${PURPLE}${week_bar}${RESET} ${week_int}%"
+  w="${DIM}Weekly${RESET} ${week_bar} ${week_int}%"
   [ -n "$week_left" ] && w="${w} ${DIM}(${week_left} / Weekly)${RESET}"
   lp="${lp:+$lp | }$w"
 fi
