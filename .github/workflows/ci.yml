@@ -54,7 +54,9 @@ jobs:
           out=$(printf '{"model":{"display_name":"Sonnet 5"},"cwd":"%s","context_window":{"used_percentage":11,"context_window_size":1000000},"rate_limits":{"five_hour":{"used_percentage":94,"resets_at":%s},"seven_day":{"used_percentage":11,"resets_at":%s}}}' "$PWD" "$five_resets" "$week_resets" | "$BASH_BIN" bin/statusline.sh)
           echo "$out"
           echo "$out" | grep -q "Sonnet 5"
-          echo "$out" | grep -q "1M context"
+          echo "$out" | grep -q "11%"
+          # context_window_size is the model's maximum, not the session's window.
+          if echo "$out" | grep -q "1M"; then echo "shows the model's maximum context size"; exit 1; fi
           echo "$out" | grep -q "Usage"
           echo "$out" | grep -q "Weekly"
           echo "$out" | grep -q "/ 5h"

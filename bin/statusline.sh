@@ -176,17 +176,11 @@ if command -v git >/dev/null 2>&1 && git -C "$cwd" rev-parse --is-inside-work-tr
   fi
 fi
 
+# No context size here: context_window_size is the model's maximum (1M), not
+# the auto-compact window the session really has (400K by default), and the
+# payload doesn't carry the latter. used_percentage below does count against it.
 model="$(get '.model.display_name')"
-
-# Extended-context models (e.g. 1M-token Sonnet/Opus) get a "(1M context)"
-# annotation; the default 200K window isn't worth calling out.
-ctx_size="$(get '.context_window.context_window_size')"
-ctx_annotation=""
-if [ -n "$ctx_size" ] && [ "$ctx_size" -gt 200000 ] 2>/dev/null; then
-  ctx_m=$(( ctx_size / 1000000 ))
-  [ "$ctx_m" -ge 1 ] && ctx_annotation=" (${ctx_m}M context)"
-fi
-model_colored="${CYAN}[${model}${ctx_annotation}]${RESET}"
+model_colored="${CYAN}[${model}]${RESET}"
 
 # Reasoning effort, only shown when Claude Code actually exposes it.
 effort="$(get '.effort.level')"
